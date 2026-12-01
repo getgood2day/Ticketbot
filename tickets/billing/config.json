@@ -16,20 +16,6 @@
             "panel": "general"
         }
     ],
-    "form_options": [
-        {
-            "label": "asdf",
-            "placeholder": "asfda",
-            "required": true,
-            "long": true
-        },
-        {
-            "label": "asfsdf",
-            "placeholder": "afsfs",
-            "required": true,
-            "long": true
-        }
-    ],
     "embed_title": "Need Help?",
     "embed_description": "Select a support topic below to open a ticket.zzzz",
     "embed_color": "#42f7f7",
@@ -52,5 +38,19 @@
         "description": "Thank you for opening a ticket. A team member will assist you shortly.",
         "color": "#42f7f7",
         "footer_image": "https://your-image-link.com/welcome-banner.png"
-    }
+    },
+    "form_fields": [
+        {
+            "label": "asdf",
+            "placeholder": "asfda",
+            "required": true,
+            "long": true
+        },
+        {
+            "label": "asfsdf",
+            "placeholder": "afsfs",
+            "required": true,
+            "long": true
+        }
+    ]
 }

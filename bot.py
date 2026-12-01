@@ -1,333 +1,728 @@
-import discord
-from discord.ext import commands
-from discord import app_commands
-import os, json, io
-from datetime import datetime
+"""Discord ticket bot.
 
-GUILD_ID = 1116123036249231440
-TICKET_FOLDER = "tickets"
-LOG_CHANNEL_ID = 1116123036328927314  # Replace with your log channel ID
-VOUCHES_CHANNEL_ID = 1116123036962275337  # Replace with your vouches channel ID
-RECEIPT_CONFIG = os.path.join("configs", "receipt_config.json")  # Path to custom receipt config
+Buttons and dropdowns are routed by their custom_id in on_interaction, so
+panels, close buttons and vouch buttons keep working after the bot restarts.
+"""
+import asyncio
+import io
+import logging
+import re
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+import settings
+import storage
+from storage import ConfigError, parse_color
+
+log = logging.getLogger("ticketbot")
+
+# Custom ID prefixes for components this bot owns.
+CID_OPEN = "tb:open:"      # tb:open:<panel>          panel "Open Ticket" button
+CID_SELECT = "tb:select:"  # tb:select:<panel>        panel dropdown
+CID_CLOSE = "tb:close"     #                          close button inside a ticket
+CID_VOUCH = "tb:vouch:"    # tb:vouch:<customer id>   vouch button under a receipt
+# Custom IDs used by panels posted with the old version of the bot.
+LEGACY_OPEN = "open_ticket"
+LEGACY_DROPDOWN = "dropdown_ticket"
+LEGACY_CLOSE = "close_ticket"
+
+DEFAULT_LINK_LABEL = "Instant Delivery"
+DEFAULT_LINK_URL = "https://geniuscorp.shop"
+
+TOPIC_OWNER_RE = re.compile(r"Ticket owner: (\d+)")
+TOPIC_PANEL_RE = re.compile(r"panel: ([A-Za-z0-9_-]+)")
+LEGACY_NAME_RE = re.compile(r"^ticket-(\d{15,25})$")
+
+MAX_FORM_FIELDS = 5  # Discord limit per modal
 
 intents = discord.Intents.default()
-intents.message_content = True
-intents.guilds = True
+intents.message_content = True  # needed to read message text for transcripts
 intents.members = True
 
-bot = commands.Bot(command_prefix="!", intents=intents)
 
-class TicketDropdown(discord.ui.Select):
-    def __init__(self, options):
-        select_options = [
-            discord.SelectOption(label=opt["title"], description=opt["description"], value=opt["panel"]) for opt in options
-        ]
-        super().__init__(placeholder="Select a ticket option...", options=select_options, custom_id="dropdown_ticket")
+class TicketBot(commands.Bot):
+    def __init__(self):
+        super().__init__(command_prefix=commands.when_mentioned, intents=intents)
+        self.ticket_locks: dict[int, asyncio.Lock] = {}
+        self.recent_tickets: dict[int, int] = {}  # user id -> channel id, covers cache lag
+        self.closing: set[int] = set()
 
-    async def callback(self, interaction: discord.Interaction):
-        await create_ticket_for_user(interaction, self.values[0])
+    async def setup_hook(self):
+        # Runs once per process, unlike on_ready which fires on every reconnect.
+        if settings.GUILD_ID:
+            guild = discord.Object(id=settings.GUILD_ID)
+            self.tree.copy_global_to(guild=guild)
+            synced = await self.tree.sync(guild=guild)
+            log.info("Synced %d commands to guild %s", len(synced), settings.GUILD_ID)
+        else:
+            synced = await self.tree.sync()
+            log.info("Synced %d global commands (can take up to an hour to appear)", len(synced))
 
-class TicketDropdownView(discord.ui.View):
-    def __init__(self, options):
-        super().__init__(timeout=None)
-        self.add_item(TicketDropdown(options))
+    async def on_ready(self):
+        log.info("Logged in as %s (%s)", self.user, self.user.id)
 
-class TicketButton(discord.ui.View):
-    def __init__(self, panel_name: str):
-        super().__init__(timeout=None)
-        self.panel_name = panel_name
-        self.add_item(discord.ui.Button(label="Instant Delivery", style=discord.ButtonStyle.link, url="https://geniuscorp.shop"))
 
-    @discord.ui.button(label="Open Ticket", style=discord.ButtonStyle.green, custom_id="open_ticket")
-    async def open_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await create_ticket_for_user(interaction, self.panel_name)
+bot = TicketBot()
 
-class CloseButton(discord.ui.View):
-    def __init__(self, channel: discord.TextChannel, user: discord.User):
-        super().__init__(timeout=None)
-        self.channel = channel
-        self.user = user
 
-    @discord.ui.button(label="Close Ticket", style=discord.ButtonStyle.red, custom_id="close_ticket")
-    async def close(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user != self.user and not interaction.user.guild_permissions.manage_channels:
-            await interaction.response.send_message("❌ You don't have permission to close this ticket.", ephemeral=True)
-            return
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 
-        messages = [msg async for msg in self.channel.history(limit=1000, oldest_first=True)]
-        transcript = "\n".join([f"[{msg.created_at.strftime('%Y-%m-%d %H:%M')}] {msg.author}: {msg.content}" for msg in messages])
-        transcript_file = discord.File(io.StringIO(transcript), filename="transcript.txt")
+def ticket_topic(owner_id, panel):
+    return f"Ticket owner: {owner_id} | panel: {panel}"
 
-        log_channel = bot.get_channel(LOG_CHANNEL_ID)
-        if log_channel:
-            await log_channel.send(content=f"📄 Transcript for {self.channel.name}", file=transcript_file)
+
+def ticket_owner_id(channel):
+    """Owner's user ID if this channel is a ticket created by the bot, else None."""
+    if not isinstance(channel, discord.TextChannel):
+        return None
+    return owner_id_from(channel.topic, channel.name)
+
+
+def owner_id_from(topic, name):
+    if topic:
+        m = TOPIC_OWNER_RE.search(topic)
+        if m:
+            return int(m.group(1))
+    m = LEGACY_NAME_RE.match(name or "")
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def ticket_panel_name(channel):
+    topic = getattr(channel, "topic", None) or ""
+    m = TOPIC_PANEL_RE.search(topic)
+    return m.group(1) if m else None
+
+
+def channel_name_for(prefix, user):
+    raw = f"{prefix or 'ticket'}-{user.name}".lower()
+    cleaned = re.sub(r"[^a-z0-9_-]+", "-", raw).strip("-")
+    return (cleaned or f"ticket-{user.id}")[:90]
+
+
+def _role_ids(values):
+    out = set()
+    for v in values or []:
         try:
-            await self.user.send(content=f"📄 Here's the transcript for your ticket: {self.channel.name}", file=transcript_file)
-        except:
-            pass
+            out.add(int(v))
+        except (TypeError, ValueError):
+            continue
+    return out
 
-        await self.channel.delete()
 
-class VouchModal(discord.ui.Modal, title="Leave a Vouch"):
-    def __init__(self, user_id):
-        super().__init__()
-        self.user_id = user_id
-        self.add_item(discord.ui.TextInput(label="What would you like to say?", style=discord.TextStyle.paragraph, custom_id="vouch"))
+def is_staff(member, panel_config=None):
+    if not isinstance(member, discord.Member):
+        return False
+    if member.guild_permissions.administrator:
+        return True
+    allowed_ids = set(settings.STAFF_ROLE_IDS)
+    if panel_config:
+        allowed_ids |= _role_ids(panel_config.get("allowed_roles"))
+    for role in member.roles:
+        if role.id in allowed_ids or role.name in settings.STAFF_ROLE_NAMES:
+            return True
+    return False
+
+
+def safe_load_panel(panel):
+    try:
+        return storage.load_panel(panel)
+    except ConfigError:
+        return None
+
+
+def load_optional_config(filename):
+    """Config files under configs/ are optional: missing or broken means use defaults."""
+    try:
+        return storage.load_config(filename)
+    except ConfigError as e:
+        log.warning("%s", e)
+        return {}
+
+
+def apply_footer(embed, footer):
+    if isinstance(footer, dict) and (footer.get("text") or footer.get("icon_url")):
+        embed.set_footer(text=footer.get("text") or None, icon_url=footer.get("icon_url") or None)
+
+
+def find_open_ticket(guild, user_id):
+    recent_id = bot.recent_tickets.get(user_id)
+    if recent_id:
+        channel = guild.get_channel(recent_id)
+        if channel is not None:
+            return channel
+        bot.recent_tickets.pop(user_id, None)
+    for channel in guild.text_channels:
+        if ticket_owner_id(channel) == user_id:
+            return channel
+    return None
+
+
+async def get_text_channel(channel_id):
+    if not channel_id:
+        return None
+    channel = bot.get_channel(channel_id)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(channel_id)
+        except discord.HTTPException as e:
+            log.warning("Could not fetch channel %s: %s", channel_id, e)
+            return None
+    return channel
+
+
+def build_dropdown_options(raw_options):
+    """Turn config dropdown_options into valid SelectOptions (Discord: max 25, unique values)."""
+    options = []
+    seen = set()
+    for opt in raw_options or []:
+        if not isinstance(opt, dict):
+            continue
+        label = str(opt.get("title") or "").strip()[:100]
+        value = str(opt.get("panel") or "").strip()[:100]
+        if not label or not value or value in seen:
+            continue
+        seen.add(value)
+        description = str(opt.get("description") or "").strip()[:100] or None
+        options.append(discord.SelectOption(label=label, value=value, description=description))
+        if len(options) == 25:
+            break
+    return options
+
+
+async def respond(interaction, content, **kwargs):
+    """Reply ephemerally whether or not the interaction has been answered yet."""
+    kwargs.setdefault("ephemeral", True)
+    if interaction.response.is_done():
+        await interaction.followup.send(content, **kwargs)
+    else:
+        await interaction.response.send_message(content, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Views (layout only; clicks are handled in on_interaction)
+# ---------------------------------------------------------------------------
+
+def panel_view(panel, config):
+    view = discord.ui.View(timeout=None)
+    options = build_dropdown_options(config.get("dropdown_options")) if config.get("use_dropdown") else []
+    if options:
+        view.add_item(discord.ui.Select(
+            custom_id=f"{CID_SELECT}{panel}",
+            placeholder="Select a ticket option...",
+            options=options,
+        ))
+    else:
+        view.add_item(discord.ui.Button(
+            label="Open Ticket", style=discord.ButtonStyle.green, custom_id=f"{CID_OPEN}{panel}",
+        ))
+    view.add_item(discord.ui.Button(label=DEFAULT_LINK_LABEL, style=discord.ButtonStyle.link, url=DEFAULT_LINK_URL))
+    return view
+
+
+def close_view():
+    view = discord.ui.View(timeout=None)
+    view.add_item(discord.ui.Button(label="Close Ticket", style=discord.ButtonStyle.red, custom_id=CID_CLOSE))
+    return view
+
+
+def vouch_view(customer_id):
+    view = discord.ui.View(timeout=None)
+    view.add_item(discord.ui.Button(
+        label="Leave a Vouch", style=discord.ButtonStyle.success, custom_id=f"{CID_VOUCH}{customer_id}",
+    ))
+    return view
+
+
+# ---------------------------------------------------------------------------
+# Opening tickets
+# ---------------------------------------------------------------------------
+
+class TicketFormModal(discord.ui.Modal):
+    def __init__(self, panel, config, fields):
+        title = str(config.get("form_title") or config.get("embed_title") or "Open a Ticket")[:45]
+        super().__init__(title=title, timeout=600)
+        self.panel = panel
+        self.config = config
+        self.inputs = []
+        for field in fields[:MAX_FORM_FIELDS]:
+            text_input = discord.ui.TextInput(
+                label=str(field.get("label"))[:45],
+                placeholder=(str(field.get("placeholder") or "")[:100] or None),
+                required=bool(field.get("required", True)),
+                style=discord.TextStyle.paragraph if field.get("long") else discord.TextStyle.short,
+                max_length=1000 if field.get("long") else 200,
+            )
+            self.inputs.append(text_input)
+            self.add_item(text_input)
 
     async def on_submit(self, interaction: discord.Interaction):
-        vouch_channel = bot.get_channel(VOUCHES_CHANNEL_ID)
-        if not vouch_channel:
-            await interaction.response.send_message("❌ Vouch channel not found.", ephemeral=True)
-            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        answers = [(i.label, i.value) for i in self.inputs]
+        await create_ticket(interaction, self.panel, self.config, answers)
 
-        config_path = os.path.join("configs", "vouch_config.json")
-        if not os.path.exists(config_path):
-            await interaction.response.send_message("❌ Vouch config not found.", ephemeral=True)
-            return
+    async def on_error(self, interaction, error):
+        log.exception("Ticket form failed", exc_info=error)
+        await respond(interaction, "❌ Something went wrong opening your ticket. Please try again or contact staff.")
 
-        with open(config_path, "r") as f:
-            config = json.load(f)
 
-        embed = discord.Embed(
-            title=config.get("title", "New Vouch"),
-            description=self.children[0].value,
-            color=int(config.get("color", "#00ff00").lstrip("#"), 16)
-        )
-        embed.set_author(name=f"Vouch from {interaction.user}", icon_url=interaction.user.avatar.url if interaction.user.avatar else None)
-
-        footer = config.get("footer")
-        if footer:
-            embed.set_footer(text=footer.get("text", ""), icon_url=footer.get("icon_url"))
-
-        await vouch_channel.send(embed=embed)
-        await interaction.response.send_message("✅ Vouch submitted. Thanks!", ephemeral=True)
-        await vouch_channel.send(f"Vouch from <@{self.user_id}>")
-
-class VouchView(discord.ui.View):
-    def __init__(self, user_id):
-        super().__init__(timeout=None)
-        self.user_id = user_id
-        self.add_item(VouchButton(user_id))
-
-class VouchButton(discord.ui.Button):
-    def __init__(self, user_id):
-        super().__init__(label="Leave a Vouch", style=discord.ButtonStyle.success)
-        self.user_id = user_id
-
-    async def callback(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(VouchModal(self.user_id))
-
-async def create_ticket_for_user(interaction: discord.Interaction, panel_name: str):
-    """
-    Creates a ticket channel for the user who interacted with the ticket dropdown or button.
-    """
-    guild = interaction.guild
-    user = interaction.user
-
-    # Check if the user already has a ticket
-    existing_ticket = discord.utils.get(guild.text_channels, name=f"ticket-{user.id}")
-    if existing_ticket:
-        await interaction.response.send_message("❌ You already have an open ticket.", ephemeral=True)
+async def start_ticket(interaction: discord.Interaction, panel, fallback_panel=None):
+    """Entry point for the panel button and dropdown."""
+    if interaction.guild is None:
+        await respond(interaction, "❌ Tickets can only be opened inside the server.")
         return
 
-    # Create the ticket channel
-    category = discord.utils.get(guild.categories, name="Tickets")  # Ensure a 'Tickets' category exists
-    if not category:
-        category = await guild.create_category("Tickets")
+    config = safe_load_panel(panel) if storage.is_valid_panel_name(panel) else None
+    if config is None and fallback_panel:
+        # Dropdown option points at a panel folder that doesn't exist: use the panel it was posted from.
+        config = safe_load_panel(fallback_panel)
+        if config is not None:
+            log.warning("Dropdown panel %r not found, using %r instead", panel, fallback_panel)
+            panel = fallback_panel
+    if config is None:
+        await respond(interaction, "❌ This ticket option isn't set up correctly. Please tell a staff member.")
+        log.error("Panel config not found for %r", panel)
+        return
 
+    existing = find_open_ticket(interaction.guild, interaction.user.id)
+    if existing:
+        await respond(interaction, f"❌ You already have an open ticket: {existing.mention}")
+        return
+
+    fields = storage.form_fields(config)
+    if config.get("use_form") and fields:
+        await interaction.response.send_modal(TicketFormModal(panel, config, fields))
+        return
+
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    await create_ticket(interaction, panel, config, answers=None)
+
+
+def build_overwrites(guild, user, config):
+    user_perms = {"view_channel": True, "send_messages": True, "read_message_history": True}
+    for key, value in (config.get("permissions") or {}).items():
+        if isinstance(value, bool) and key in discord.Permissions.VALID_FLAGS:
+            user_perms[key] = value
+    user_perms["view_channel"] = True  # the customer must always see their own ticket
+
+    staff = dict(view_channel=True, send_messages=True, read_message_history=True,
+                 attach_files=True, embed_links=True)
     overwrites = {
         guild.default_role: discord.PermissionOverwrite(view_channel=False),
-        user: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True),
+        guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
+                                              attach_files=True, embed_links=True),
+        user: discord.PermissionOverwrite(**user_perms),
     }
+    staff_role_ids = _role_ids(config.get("allowed_roles")) | set(settings.STAFF_ROLE_IDS)
+    for role in guild.roles:
+        if role.id in staff_role_ids or role.name in settings.STAFF_ROLE_NAMES:
+            overwrites[role] = discord.PermissionOverwrite(**staff)
+    return overwrites
 
-    ticket_channel = await guild.create_text_channel(name=f"ticket-{user.id}", category=category, overwrites=overwrites)
 
-    # Send a message in the ticket channel
-    await ticket_channel.send(
-        f"Hello {user.mention}, thank you for creating a ticket! A staff member will be with you shortly.",
-        view=CloseButton(ticket_channel, user)
-    )
+async def resolve_category(guild, config):
+    category_id = config.get("category_id")
+    try:
+        category_id = int(category_id) if category_id else 0
+    except (TypeError, ValueError):
+        category_id = 0
+    if category_id:
+        category = guild.get_channel(category_id)
+        if isinstance(category, discord.CategoryChannel):
+            return category
+        log.warning("category_id %s not found, using '%s'", category_id, settings.DEFAULT_TICKET_CATEGORY)
+    category = discord.utils.get(guild.categories, name=settings.DEFAULT_TICKET_CATEGORY)
+    if category is None:
+        category = await guild.create_category(settings.DEFAULT_TICKET_CATEGORY, reason="Ticket bot category")
+    return category
 
-    # Respond to the interaction
-    await interaction.response.send_message(
-        f"✅ Your ticket has been created: {ticket_channel.mention}", ephemeral=True
-    )
 
-@bot.tree.command(name="receipt", description="Send a receipt to a customer via DM")
-async def receipt(interaction: discord.Interaction, customer: discord.Member, amount: str, item: str):
-    if not os.path.exists(RECEIPT_CONFIG):
-        await interaction.response.send_message("❌ Receipt config not found.", ephemeral=True)
-        return
-
-    with open(RECEIPT_CONFIG, "r") as f:
-        config = json.load(f)
-
+def welcome_embed(config, user):
+    cfg = config.get("welcome_embed") or {}
     embed = discord.Embed(
-        title=config.get("title", "Receipt (Customer's Copy)"),
-        color=int(config.get("color", "#008080").lstrip("#"), 16)
+        title=cfg.get("title") or "Ticket opened",
+        description=cfg.get("description") or "Thank you for creating a ticket! A staff member will be with you shortly.",
+        color=parse_color(cfg.get("color"), default=0x42F7F7),
     )
-    embed.add_field(name=config.get("customer_label", "Customer"), value=f"<@{customer.id}>", inline=False)
-    embed.add_field(name=config.get("amount_label", "Amount Spent"), value=amount, inline=False)
-    embed.add_field(name=config.get("item_label", "Items Purchased"), value=item, inline=False)
-    embed.add_field(name=config.get("note_label", "Note"), value=config.get("note_text", "Thanks for shopping with us!"), inline=False)
+    if cfg.get("footer_image"):
+        embed.set_image(url=cfg["footer_image"])
+    apply_footer(embed, cfg.get("footer"))
+    return embed
 
-    footer = config.get("footer")
-    if footer:
-        embed.set_footer(text=footer.get("text", ""), icon_url=footer.get("icon_url"))
 
-    image = config.get("image_url")
-    if image:
-        embed.set_image(url=image)
+async def create_ticket(interaction, panel, config, answers):
+    """Create the channel. The interaction must already be deferred."""
+    guild, user = interaction.guild, interaction.user
+    lock = bot.ticket_locks.setdefault(user.id, asyncio.Lock())
+    async with lock:
+        existing = find_open_ticket(guild, user.id)
+        if existing:
+            await interaction.followup.send(f"❌ You already have an open ticket: {existing.mention}", ephemeral=True)
+            return
+        try:
+            category = await resolve_category(guild, config)
+            channel = await guild.create_text_channel(
+                name=channel_name_for(config.get("ticket_prefix"), user),
+                category=category,
+                overwrites=build_overwrites(guild, user, config),
+                topic=ticket_topic(user.id, panel),
+                reason=f"Ticket opened by {user} ({user.id})",
+            )
+        except discord.Forbidden:
+            log.exception("Missing permissions to create ticket channel")
+            await interaction.followup.send(
+                "❌ I don't have permission to create ticket channels. Please tell a staff member.", ephemeral=True)
+            return
+        bot.recent_tickets[user.id] = channel.id
 
-    await customer.send(embed=embed, silent=True)
+    embeds = [welcome_embed(config, user)]
+    if answers:
+        form_embed = discord.Embed(title="Ticket details", color=parse_color(config.get("embed_color"), 0x42F7F7))
+        for label, value in answers:
+            form_embed.add_field(name=label, value=(value or "-")[:1024], inline=False)
+        embeds.append(form_embed)
+    await channel.send(content=user.mention, embeds=embeds, view=close_view())
+    await interaction.followup.send(f"✅ Your ticket has been created: {channel.mention}", ephemeral=True)
+    log.info("Opened ticket %s for %s (panel %s)", channel.name, user, panel)
 
-    vouch_thanks_config = os.path.join("configs", "vouch_thanks_config.json")
-    if os.path.exists(vouch_thanks_config):
-        with open(vouch_thanks_config, "r") as f:
-            thanks_cfg = json.load(f)
-        thank_you_embed = discord.Embed(
-            title=thanks_cfg.get("title"),
-            description=thanks_cfg.get("description", "Thanks for shopping with GeniusCorp! If you'd like, feel free to leave a vouch below."),
-            color=int(thanks_cfg.get("color", "#008080").lstrip("#"), 16)
-        )
-        if footer := thanks_cfg.get("footer"):
-            thank_you_embed.set_footer(text=footer.get("text", ""), icon_url=footer.get("icon_url"))
-        if image := thanks_cfg.get("image_url"):
-            thank_you_embed.set_image(url=image)
-    else:
-        thank_you_embed = discord.Embed(
-            description="Thanks for shopping with GeniusCorp! If you'd like, feel free to leave a vouch below.",
-            color=discord.Color.teal()
-        )
 
-    await interaction.channel.send(embed=thank_you_embed, view=VouchView(customer.id))
-    await interaction.response.send_message(f"✅ Receipt sent to {customer.mention}.", ephemeral=True)
+# ---------------------------------------------------------------------------
+# Closing tickets
+# ---------------------------------------------------------------------------
 
-@bot.tree.command(name="ticketpanel", description="Post a ticket panel")
-@app_commands.describe(panel="The ticket panel folder name")
-async def ticketpanel(interaction: discord.Interaction, panel: str):
-    if not interaction.user.guild_permissions.administrator:
-        await interaction.response.send_message("❌ You must be an admin to use this command.", ephemeral=True)
-        return
+def format_message_line(msg):
+    parts = []
+    if msg.content:
+        parts.append(msg.content)
+    for embed in msg.embeds:
+        bits = [b for b in (embed.title, embed.description) if b]
+        bits += [f"{f.name}: {f.value}" for f in embed.fields]
+        if bits:
+            parts.append("[Embed] " + " | ".join(bits))
+    for attachment in msg.attachments:
+        parts.append(f"[Attachment] {attachment.filename} {attachment.url}")
+    for sticker in getattr(msg, "stickers", []) or []:
+        parts.append(f"[Sticker] {sticker.name}")
+    text = "\n    ".join(parts) if parts else "[No content]"
+    return f"[{msg.created_at.strftime('%Y-%m-%d %H:%M UTC')}] {msg.author} ({msg.author.id}): {text}"
 
-    panel_path = os.path.join(TICKET_FOLDER, panel, "config.json")
-    if not os.path.exists(panel_path):
-        await interaction.response.send_message("❌ Panel config not found.", ephemeral=True)
-        return
 
-    with open(panel_path, "r") as f:
-        config = json.load(f)
+async def build_transcript(channel):
+    lines = [f"Transcript of #{channel.name} ({channel.id})"]
+    count = 0
+    async for msg in channel.history(limit=None, oldest_first=True):
+        lines.append(format_message_line(msg))
+        count += 1
+    lines.insert(1, f"{count} messages\n")
+    return "\n".join(lines).encode("utf-8")
 
-    color = int(config.get("embed_color", "#2f3136").lstrip("#"), 16)
-    embed = discord.Embed(
-        title=config.get("embed_title", "Open a Ticket"),
-        description=config.get("embed_description", "Click below to create a ticket."),
-        color=color
-    )
 
-    if footer_img := config.get("footer_image"):
-        embed.set_image(url=footer_img)
-
-    if config.get("use_dropdown") and "dropdown_options" in config:
-        view = TicketDropdownView(config["dropdown_options"])
-    else:
-        view = TicketButton(panel_name=panel)
-
-    await interaction.channel.send(embed=embed, view=view)
-    await interaction.response.send_message("✅ Ticket panel posted.", ephemeral=True)
-
-@bot.tree.command(name="closeticket", description="Sends transcript to the ticket creator, logs it, and closes the ticket.")
-async def closeticket(interaction: discord.Interaction):
-    # Allowed roles for using the command
-    allowed_roles = ["Support", "Owner"]
-    if not any(role.name in allowed_roles for role in interaction.user.roles):
-        await interaction.response.send_message("❌ You don't have permission to use this command.", ephemeral=True)
-        return
-
-    await interaction.response.send_message("📤 Generating transcript...", ephemeral=True)
-
+async def close_ticket(interaction: discord.Interaction):
     channel = interaction.channel
-
-    # Step 1: Collect messages from the channel
-    messages = [msg async for msg in channel.history(limit=1000, oldest_first=True)]
-
-    # Step 2: Determine the ticket creator (first non-bot message)
-    ticket_creator = None
-    for msg in messages:
-        if not msg.author.bot:
-            ticket_creator = msg.author
-            break
-
-    if not ticket_creator:
-        await interaction.response.send_message("❌ Could not determine the ticket creator.", ephemeral=True)
+    owner_id = ticket_owner_id(channel)
+    if owner_id is None:
+        await respond(interaction, "❌ This only works inside a ticket channel.")
         return
-
-    # Step 3: Generate transcript
-    transcript_text = "\n".join(
-        f"[{msg.created_at.strftime('%Y-%m-%d %H:%M')}] {msg.author}: {msg.content or '[No content]'}"
-        for msg in messages
-    )
-    transcript_file = discord.File(io.BytesIO(transcript_text.encode('utf-8')), filename="transcript.txt")
-
-    # Step 4: Send transcript to ticket creator
+    panel_cfg = safe_load_panel(ticket_panel_name(channel) or "") if ticket_panel_name(channel) else None
+    if interaction.user.id != owner_id and not is_staff(interaction.user, panel_cfg):
+        await respond(interaction, "❌ You don't have permission to close this ticket.")
+        return
+    if channel.id in bot.closing:
+        await respond(interaction, "⏳ This ticket is already closing.")
+        return
+    bot.closing.add(channel.id)
     try:
-        await ticket_creator.send(
-            content=f"📄 Here's the transcript for your ticket: {channel.name}",
-            file=transcript_file
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        log.info("Closing ticket %s (requested by %s)", channel.name, interaction.user)
+
+        transcript = await build_transcript(channel)
+        filename = f"transcript-{channel.name}.txt"
+        results = []
+
+        owner = interaction.guild.get_member(owner_id)
+        if owner is None:
+            try:
+                owner = await bot.fetch_user(owner_id)
+            except discord.HTTPException:
+                owner = None
+        if owner is not None:
+            try:
+                await owner.send(content=f"📄 Here's the transcript for your ticket: {channel.name}",
+                                 file=discord.File(io.BytesIO(transcript), filename=filename))
+                results.append("✅ Transcript sent to the ticket owner")
+            except discord.HTTPException as e:
+                log.warning("Could not DM transcript to %s: %s", owner_id, e)
+                results.append("⚠️ Couldn't DM the ticket owner (their DMs may be closed)")
+        else:
+            results.append("⚠️ Ticket owner has left; no DM sent")
+
+        log_channel = await get_text_channel(settings.LOG_CHANNEL_ID)
+        if log_channel is not None:
+            try:
+                await log_channel.send(
+                    content=f"📄 Transcript for {channel.name} (owner <@{owner_id}>, closed by {interaction.user.mention})",
+                    file=discord.File(io.BytesIO(transcript), filename=filename),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                results.append("✅ Transcript saved to the log channel")
+            except discord.HTTPException as e:
+                log.warning("Could not post transcript to log channel: %s", e)
+                results.append("⚠️ Couldn't post to the log channel")
+        else:
+            results.append("⚠️ Log channel not set or not found")
+
+        results.append("🗑️ Deleting this channel in 5 seconds")
+        await interaction.followup.send("\n".join(results), ephemeral=True)
+        await asyncio.sleep(5)
+        await channel.delete(reason=f"Ticket closed by {interaction.user} ({interaction.user.id})")
+        bot.recent_tickets.pop(owner_id, None)
+        log.info("Ticket %s closed", channel.name)
+    finally:
+        bot.closing.discard(channel.id)
+
+
+# ---------------------------------------------------------------------------
+# Vouches
+# ---------------------------------------------------------------------------
+
+class VouchModal(discord.ui.Modal, title="Leave a Vouch"):
+    text = discord.ui.TextInput(label="What would you like to say?", style=discord.TextStyle.paragraph,
+                                max_length=1000)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        vouch_channel = await get_text_channel(settings.VOUCHES_CHANNEL_ID)
+        if vouch_channel is None:
+            await interaction.followup.send("❌ Vouch channel not found. Please tell a staff member.", ephemeral=True)
+            return
+        config = load_optional_config(storage.VOUCH_CONFIG)
+        embed = discord.Embed(
+            title=config.get("title") or "New Vouch",
+            description=self.text.value,
+            color=parse_color(config.get("color"), 0x00FF00),
         )
-    except Exception as e:
-        print(f"❌ Could not send transcript to ticket creator: {e}")
+        embed.set_author(name=f"Vouch from {interaction.user}", icon_url=interaction.user.display_avatar.url)
+        apply_footer(embed, config.get("footer"))
+        await vouch_channel.send(content=f"Vouch from {interaction.user.mention}", embed=embed)
+        await interaction.followup.send("✅ Vouch submitted. Thanks!", ephemeral=True)
 
-    # Step 5: Send transcript to log channel
-    log_channel = bot.get_channel(LOG_CHANNEL_ID)
-    if log_channel:
-        await log_channel.send(
-            content=f"📄 Transcript for {channel.name}",
-            file=transcript_file
-        )
-    else:
-        print("❌ Log channel not found.")
+    async def on_error(self, interaction, error):
+        log.exception("Vouch failed", exc_info=error)
+        await respond(interaction, "❌ Something went wrong submitting your vouch.")
 
-    # Step 6: Delete the ticket channel
-    await channel.delete()
-    print(f"✅ Ticket channel {channel.name} closed successfully.")
 
-@bot.tree.command(name="add", description="Add a user to this ticket")
-@app_commands.describe(user="The user to add to the ticket")
-async def add(interaction: discord.Interaction, user: discord.Member):
-    allowed_roles = ["Support", "Owner"]  # Edit roles as needed
-    if not any(role.name in allowed_roles for role in interaction.user.roles):
-        await interaction.response.send_message("❌ You don't have permission to use this command.", ephemeral=True)
+async def start_vouch(interaction, customer_id):
+    if interaction.user.id != customer_id:
+        await respond(interaction, f"❌ Only <@{customer_id}> can leave a vouch for this purchase.",
+                      allowed_mentions=discord.AllowedMentions.none())
         return
+    await interaction.response.send_modal(VouchModal())
 
-    channel = interaction.channel
-    try:
-        await channel.set_permissions(user, view_channel=True, send_messages=True, read_message_history=True)
-        await interaction.response.send_message(f"✅ {user.mention} has been added to the ticket.", ephemeral=True)
-    except Exception as e:
-        await interaction.response.send_message(f"❌ Failed to add user: {e}", ephemeral=True)
 
-@bot.tree.command(name="remove", description="Remove a user from this ticket")
-@app_commands.describe(user="The user to remove from the ticket")
-async def remove(interaction: discord.Interaction, user: discord.Member):
-    allowed_roles = ["Support", "Owner"]  # Edit roles as needed
-    if not any(role.name in allowed_roles for role in interaction.user.roles):
-        await interaction.response.send_message("❌ You don't have permission to use this command.", ephemeral=True)
-        return
-
-    channel = interaction.channel
-    try:
-        await channel.set_permissions(user, overwrite=None)
-        await interaction.response.send_message(f"✅ {user.mention} has been removed from the ticket.", ephemeral=True)
-    except Exception as e:
-        await interaction.response.send_message(f"❌ Failed to remove user: {e}", ephemeral=True)
+# ---------------------------------------------------------------------------
+# Component router
+# ---------------------------------------------------------------------------
 
 @bot.event
-async def on_ready():
-    await bot.wait_until_ready()
-    bot.tree.copy_global_to(guild=discord.Object(id=GUILD_ID))
-    await bot.tree.sync(guild=discord.Object(id=GUILD_ID))
-    print(f"[READY] Logged in as {bot.user}")
+async def on_interaction(interaction: discord.Interaction):
+    if interaction.type != discord.InteractionType.component:
+        return
+    data = interaction.data or {}
+    cid = data.get("custom_id", "")
+    try:
+        if cid.startswith(CID_OPEN):
+            await start_ticket(interaction, cid[len(CID_OPEN):])
+        elif cid.startswith(CID_SELECT):
+            values = data.get("values") or []
+            if values:
+                await start_ticket(interaction, values[0], fallback_panel=cid[len(CID_SELECT):])
+        elif cid in (CID_CLOSE, LEGACY_CLOSE):
+            await close_ticket(interaction)
+        elif cid.startswith(CID_VOUCH):
+            await start_vouch(interaction, int(cid[len(CID_VOUCH):]))
+        elif cid == LEGACY_DROPDOWN:
+            values = data.get("values") or []
+            if values:
+                await start_ticket(interaction, values[0])
+        elif cid == LEGACY_OPEN:
+            await respond(interaction, "❌ This panel is out of date. Please ask a staff member to post it again.")
+    except Exception:
+        log.exception("Error handling component %s", cid)
+        try:
+            await respond(interaction, "❌ Something went wrong. Please try again or contact staff.")
+        except discord.HTTPException:
+            pass
 
-from config import TOKEN
-bot.run(TOKEN)
+
+# ---------------------------------------------------------------------------
+# Slash commands
+# ---------------------------------------------------------------------------
+
+async def require_ticket_staff(interaction):
+    """Common checks for staff commands used inside a ticket. Returns True if allowed."""
+    if ticket_owner_id(interaction.channel) is None:
+        await respond(interaction, "❌ This command only works inside a ticket channel.")
+        return False
+    panel = ticket_panel_name(interaction.channel)
+    if not is_staff(interaction.user, safe_load_panel(panel) if panel else None):
+        await respond(interaction, "❌ You don't have permission to use this command.")
+        return False
+    return True
+
+
+@bot.tree.command(name="receipt", description="Send a receipt to a customer via DM")
+@app_commands.guild_only()
+@app_commands.describe(customer="Who bought it", amount="Amount paid, e.g. $25", item="What they bought")
+async def receipt(interaction: discord.Interaction, customer: discord.Member, amount: str, item: str):
+    if not is_staff(interaction.user):
+        await respond(interaction, "❌ You don't have permission to use this command.")
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    config = load_optional_config(storage.RECEIPT_CONFIG)
+
+    embed = discord.Embed(
+        title=config.get("title") or "Receipt (Customer's Copy)",
+        color=parse_color(config.get("color"), 0x008080),
+    )
+    embed.add_field(name=config.get("customer_label") or "Customer", value=customer.mention, inline=False)
+    embed.add_field(name=config.get("amount_label") or "Amount Spent", value=amount[:1024], inline=False)
+    embed.add_field(name=config.get("item_label") or "Items Purchased", value=item[:1024], inline=False)
+    embed.add_field(name=config.get("note_label") or "Note",
+                    value=config.get("note_text") or "Thanks for shopping with us!", inline=False)
+    apply_footer(embed, config.get("footer"))
+    if config.get("image_url"):
+        embed.set_image(url=config["image_url"])
+
+    results = []
+    try:
+        await customer.send(embed=embed, silent=True)
+        results.append(f"✅ Receipt sent to {customer.mention}")
+    except discord.HTTPException as e:
+        log.warning("Could not DM receipt to %s: %s", customer.id, e)
+        results.append(f"⚠️ Couldn't DM {customer.mention} (their DMs may be closed)")
+
+    thanks = load_optional_config(storage.VOUCH_THANKS_CONFIG)
+    thank_you = discord.Embed(
+        title=thanks.get("title") or None,
+        description=thanks.get("description")
+        or "Thanks for shopping with GeniusCorp! If you'd like, feel free to leave a vouch below.",
+        color=parse_color(thanks.get("color"), 0x008080),
+    )
+    apply_footer(thank_you, thanks.get("footer"))
+    if thanks.get("image_url"):
+        thank_you.set_image(url=thanks["image_url"])
+    try:
+        await interaction.channel.send(content=customer.mention, embed=thank_you, view=vouch_view(customer.id))
+        results.append("✅ Thank-you and vouch button posted here")
+    except discord.HTTPException as e:
+        log.warning("Could not post thank-you message: %s", e)
+        results.append("⚠️ Couldn't post the thank-you message in this channel")
+    await interaction.followup.send("\n".join(results), ephemeral=True)
+
+
+async def panel_autocomplete(interaction: discord.Interaction, current: str):
+    current = current.lower()
+    return [app_commands.Choice(name=p, value=p) for p in storage.list_panels() if current in p.lower()][:25]
+
+
+@bot.tree.command(name="ticketpanel", description="Post a ticket panel")
+@app_commands.guild_only()
+@app_commands.describe(panel="The ticket panel folder name")
+@app_commands.autocomplete(panel=panel_autocomplete)
+async def ticketpanel(interaction: discord.Interaction, panel: str):
+    if not interaction.user.guild_permissions.administrator:
+        await respond(interaction, "❌ You must be an admin to use this command.")
+        return
+    panel = panel.strip().lower()
+    try:
+        config = storage.load_panel(panel)
+    except ConfigError as e:
+        await respond(interaction, f"❌ {e}")
+        return
+
+    embed = discord.Embed(
+        title=config.get("embed_title") or "Open a Ticket",
+        description=config.get("embed_description") or "Click below to create a ticket.",
+        color=parse_color(config.get("embed_color")),
+    )
+    if config.get("footer_image"):
+        embed.set_image(url=config["footer_image"])
+
+    try:
+        await interaction.channel.send(embed=embed, view=panel_view(panel, config))
+    except discord.HTTPException as e:
+        log.exception("Could not post panel %s", panel)
+        await respond(interaction, f"❌ Couldn't post the panel: {e}")
+        return
+    await respond(interaction, "✅ Ticket panel posted.")
+
+
+@bot.tree.command(name="closeticket", description="Send the transcript to the ticket owner, log it, and close the ticket")
+@app_commands.guild_only()
+async def closeticket(interaction: discord.Interaction):
+    await close_ticket(interaction)
+
+
+@bot.tree.command(name="add", description="Add a user to this ticket")
+@app_commands.guild_only()
+@app_commands.describe(user="The user to add to the ticket")
+async def add(interaction: discord.Interaction, user: discord.Member):
+    if not await require_ticket_staff(interaction):
+        return
+    try:
+        await interaction.channel.set_permissions(user, view_channel=True, send_messages=True,
+                                                  read_message_history=True, attach_files=True,
+                                                  reason=f"Added by {interaction.user}")
+    except discord.HTTPException as e:
+        await respond(interaction, f"❌ Failed to add user: {e}")
+        return
+    await interaction.response.send_message(f"✅ {user.mention} has been added to the ticket.")
+
+
+@bot.tree.command(name="remove", description="Remove a user from this ticket")
+@app_commands.guild_only()
+@app_commands.describe(user="The user to remove from the ticket")
+async def remove(interaction: discord.Interaction, user: discord.Member):
+    if not await require_ticket_staff(interaction):
+        return
+    if user.id == ticket_owner_id(interaction.channel):
+        await respond(interaction, "❌ That's the ticket owner. Use /closeticket to close the ticket instead.")
+        return
+    if user.id == bot.user.id:
+        await respond(interaction, "❌ I can't remove myself from the ticket.")
+        return
+    try:
+        await interaction.channel.set_permissions(user, overwrite=None, reason=f"Removed by {interaction.user}")
+    except discord.HTTPException as e:
+        await respond(interaction, f"❌ Failed to remove user: {e}")
+        return
+    await interaction.response.send_message(f"✅ {user.mention} has been removed from the ticket.")
+
+
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    log.exception("Command %s failed", interaction.command.name if interaction.command else "?", exc_info=error)
+    try:
+        await respond(interaction, "❌ Something went wrong running that command.")
+    except discord.HTTPException:
+        pass
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if not settings.DISCORD_TOKEN:
+        raise SystemExit("DISCORD_TOKEN is not set. Copy .env.example to .env and add your bot token.")
+    if not settings.LOG_CHANNEL_ID:
+        log.warning("LOG_CHANNEL_ID is not set: transcripts will only be sent to ticket owners")
+    if not settings.VOUCHES_CHANNEL_ID:
+        log.warning("VOUCHES_CHANNEL_ID is not set: vouches will fail")
+    bot.run(settings.DISCORD_TOKEN, log_handler=None)
+
+
+if __name__ == "__main__":
+    main()

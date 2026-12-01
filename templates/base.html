@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% block title %}Ticket Bot Dashboard{% endblock %}</title>
+    <style>
+        body { font-family: Arial, sans-serif; max-width: 860px; margin: 32px auto; padding: 0 16px; color: #222; }
+        a { color: #0056b3; }
+        h1 { font-size: 24px; }
+        .nav { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 24px; }
+        .nav a { background: #007bff; color: #fff; padding: 8px 14px; border-radius: 5px; text-decoration: none; }
+        .nav a:hover { background: #0056b3; }
+        .nav a.current { background: #0056b3; outline: 2px solid #003d80; }
+        .flash { background: #e6f4ea; border: 1px solid #34a853; padding: 10px 12px; border-radius: 5px; }
+        .error { background: #fdecea; border: 1px solid #d93025; color: #a50e0e; padding: 10px 12px; border-radius: 5px; }
+        .muted { color: #666; font-size: 14px; }
+    </style>
+    {% block head %}{% endblock %}
+</head>
+<body>
+<h1><a href="{{ url_for('index') }}" style="color:inherit;text-decoration:none">Ticket Bot Dashboard</a></h1>
+
+<div class="muted">Configs</div>
+<div class="nav">
+    {% for f in config_files %}
+    <a href="{{ url_for('edit_config', folder='configs', name=f) }}"
+       class="{% if file_label == 'configs/' ~ f %}current{% endif %}">{{ f }}</a>
+    {% else %}
+    <span class="muted">No config files found in configs/</span>
+    {% endfor %}
+</div>
+
+<div class="muted">Ticket panels</div>
+<div class="nav">
+    {% for p in panels %}
+    <a href="{{ url_for('edit_config', folder='tickets', name=p) }}"
+       class="{% if file_label == 'tickets/' ~ p %}current{% endif %}">{{ p }}</a>
+    {% else %}
+    <span class="muted">No panels found. Create tickets/&lt;name&gt;/config.json</span>
+    {% endfor %}
+</div>
+
+{% with messages = get_flashed_messages() %}
+{% for m in messages %}<p class="flash">{{ m }}</p>{% endfor %}
+{% endwith %}
+
+{% block content %}{% endblock %}
+</body>
+</html>

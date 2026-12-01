@@ -2,14 +2,6 @@
     "use_dropdown": false,
     "use_form": false,
     "dropdown_options": [],
-    "form_options": [
-        {
-            "label": "dgs",
-            "placeholder": "sgdgs",
-            "required": true,
-            "long": true
-        }
-    ],
     "embed_title": "Need Help?",
     "embed_description": "Select a support topic below to open a ticket.",
     "embed_color": "#42f7f7",
@@ -30,5 +22,13 @@
         "description": "Thank you for opening a ticket. A team member will assist you shortly.",
         "color": "#42f7f7",
         "footer_image": "https://your-image-link.com/welcome-banner.png"
-    }
+    },
+    "form_fields": [
+        {
+            "label": "dgs",
+            "placeholder": "sgdgs",
+            "required": true,
+            "long": true
+        }
+    ]
 }
