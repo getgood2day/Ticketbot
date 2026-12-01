@@ -48,6 +48,7 @@ class TicketBot(commands.Bot):
         self.ticket_locks: dict[int, asyncio.Lock] = {}
         self.recent_tickets: dict[int, int] = {}  # user id -> channel id, covers cache lag
         self.closing: set[int] = set()
+        self.purchases_lock = asyncio.Lock()
 
     async def setup_hook(self):
         # Runs once per process, unlike on_ready which fires on every reconnect.
@@ -221,8 +222,27 @@ def panel_view(panel, config):
         view.add_item(discord.ui.Button(
             label="Open Ticket", style=discord.ButtonStyle.green, custom_id=f"{CID_OPEN}{panel}",
         ))
-    view.add_item(discord.ui.Button(label=DEFAULT_LINK_LABEL, style=discord.ButtonStyle.link, url=DEFAULT_LINK_URL))
+    link = panel_link(config)
+    if link:
+        view.add_item(discord.ui.Button(label=link[0], style=discord.ButtonStyle.link, url=link[1]))
     return view
+
+
+def panel_link(config):
+    """(label, url) for the panel's link button, or None to hide it.
+
+    Panels without link settings keep the original Instant Delivery link.
+    Set link_url to "" in a panel to hide the button.
+    """
+    url = config.get("link_url", DEFAULT_LINK_URL)
+    if not isinstance(url, str) or not url.strip():
+        return None
+    url = url.strip()
+    if not url.lower().startswith(("https://", "http://")):
+        log.warning("Ignoring link_url %r: it must start with https://", url)
+        return None
+    label = str(config.get("link_label") or DEFAULT_LINK_LABEL).strip()[:80]
+    return label, url
 
 
 def close_view():
@@ -386,7 +406,14 @@ async def create_ticket(interaction, panel, config, answers):
         for label, value in answers:
             form_embed.add_field(name=label, value=(value or "-")[:1024], inline=False)
         embeds.append(form_embed)
-    await channel.send(content=user.mention, embeds=embeds, view=close_view())
+    ping_ids = sorted(_role_ids(config.get("ping_roles")))
+    pings = " ".join(f"<@&{rid}>" for rid in ping_ids if guild.get_role(rid))
+    await channel.send(
+        content=f"{user.mention} {pings}".strip(),
+        embeds=embeds,
+        view=close_view(),
+        allowed_mentions=discord.AllowedMentions(users=[user], roles=[discord.Object(r) for r in ping_ids]),
+    )
     await interaction.followup.send(f"✅ Your ticket has been created: {channel.mention}", ephemeral=True)
     log.info("Opened ticket %s for %s (panel %s)", channel.name, user, panel)
 
@@ -419,7 +446,7 @@ async def build_transcript(channel):
         lines.append(format_message_line(msg))
         count += 1
     lines.insert(1, f"{count} messages\n")
-    return "\n".join(lines).encode("utf-8")
+    return "\n".join(lines).encode("utf-8"), count
 
 
 async def close_ticket(interaction: discord.Interaction):
@@ -437,13 +464,16 @@ async def close_ticket(interaction: discord.Interaction):
         return
     bot.closing.add(channel.id)
     try:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        progress = CloseProgress(interaction)
+        await progress.start()
         log.info("Closing ticket %s (requested by %s)", channel.name, interaction.user)
 
-        transcript = await build_transcript(channel)
+        await progress.step("📝 Saving transcript...")
+        transcript, count = await build_transcript(channel)
         filename = f"transcript-{channel.name}.txt"
-        results = []
+        await progress.done(f"✅ Transcript saved ({count} messages)")
 
+        await progress.step("📨 Sending transcript to the ticket owner...")
         owner = interaction.guild.get_member(owner_id)
         if owner is None:
             try:
@@ -454,13 +484,14 @@ async def close_ticket(interaction: discord.Interaction):
             try:
                 await owner.send(content=f"📄 Here's the transcript for your ticket: {channel.name}",
                                  file=discord.File(io.BytesIO(transcript), filename=filename))
-                results.append("✅ Transcript sent to the ticket owner")
+                await progress.done("✅ Transcript sent to the ticket owner")
             except discord.HTTPException as e:
                 log.warning("Could not DM transcript to %s: %s", owner_id, e)
-                results.append("⚠️ Couldn't DM the ticket owner (their DMs may be closed)")
+                await progress.done("⚠️ Couldn't DM the ticket owner (their DMs may be closed)")
         else:
-            results.append("⚠️ Ticket owner has left; no DM sent")
+            await progress.done("⚠️ Ticket owner has left the server; no DM sent")
 
+        await progress.step("🗂️ Posting transcript to the log channel...")
         log_channel = await get_text_channel(settings.LOG_CHANNEL_ID)
         if log_channel is not None:
             try:
@@ -469,21 +500,58 @@ async def close_ticket(interaction: discord.Interaction):
                     file=discord.File(io.BytesIO(transcript), filename=filename),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
-                results.append("✅ Transcript saved to the log channel")
+                await progress.done("✅ Transcript posted to the log channel")
             except discord.HTTPException as e:
                 log.warning("Could not post transcript to log channel: %s", e)
-                results.append("⚠️ Couldn't post to the log channel")
+                await progress.done("⚠️ Couldn't post to the log channel")
         else:
-            results.append("⚠️ Log channel not set or not found")
+            await progress.done("⚠️ Log channel not set or not found")
 
-        results.append("🗑️ Deleting this channel in 5 seconds")
-        await interaction.followup.send("\n".join(results), ephemeral=True)
-        await asyncio.sleep(5)
+        for remaining in (5, 4, 3, 2, 1):
+            await progress.step(f"🗑️ Deleting this channel in {remaining}...")
+            await asyncio.sleep(1)
         await channel.delete(reason=f"Ticket closed by {interaction.user} ({interaction.user.id})")
         bot.recent_tickets.pop(owner_id, None)
         log.info("Ticket %s closed", channel.name)
     finally:
         bot.closing.discard(channel.id)
+
+
+class CloseProgress:
+    """A message in the ticket that shows each closing step as it happens."""
+
+    def __init__(self, interaction):
+        self.interaction = interaction
+        self.lines = []
+        self.current = None
+
+    def render(self):
+        lines = self.lines + ([self.current] if self.current else [])
+        return discord.Embed(
+            title="Closing ticket",
+            description="\n".join(lines) or "Starting...",
+            color=0xF0B232,
+        ).set_footer(text=f"Closed by {self.interaction.user}")
+
+    async def _update(self):
+        try:
+            await self.interaction.edit_original_response(embed=self.render())
+        except discord.HTTPException as e:
+            log.warning("Could not update close progress: %s", e)
+
+    async def start(self):
+        await self.interaction.response.send_message(embed=self.render())
+
+    async def step(self, text):
+        self.current = text
+        log.info("[close %s] %s", self.interaction.channel, text)
+        await self._update()
+
+    async def done(self, text):
+        self.current = None
+        self.lines.append(text)
+        log.info("[close %s] %s", self.interaction.channel, text)
+        await self._update()
 
 
 # ---------------------------------------------------------------------------
@@ -577,28 +645,46 @@ async def require_ticket_staff(interaction):
 
 @bot.tree.command(name="receipt", description="Send a receipt to a customer via DM")
 @app_commands.guild_only()
-@app_commands.describe(customer="Who bought it", amount="Amount paid, e.g. $25", item="What they bought")
+@app_commands.describe(customer="Who bought it", amount="Amount paid, e.g. 25 or $25.50", item="What they bought")
 async def receipt(interaction: discord.Interaction, customer: discord.Member, amount: str, item: str):
     if not is_staff(interaction.user):
         await respond(interaction, "❌ You don't have permission to use this command.")
         return
+    value = storage.parse_amount(amount)
+    if value is None:
+        await respond(interaction, f"❌ `{amount}` isn't a valid amount. Use a number like 25 or $25.50.")
+        return
     await interaction.response.defer(ephemeral=True, thinking=True)
     config = load_optional_config(storage.RECEIPT_CONFIG)
+    symbol = config.get("currency_symbol", "$")
+    async with bot.purchases_lock:
+        total, purchases = storage.record_purchase(
+            customer.id, value, item[:200], interaction.user.id,
+            discord.utils.utcnow().isoformat(timespec="seconds"),
+        )
 
     embed = discord.Embed(
         title=config.get("title") or "Receipt (Customer's Copy)",
         color=parse_color(config.get("color"), 0x008080),
     )
     embed.add_field(name=config.get("customer_label") or "Customer", value=customer.mention, inline=False)
-    embed.add_field(name=config.get("amount_label") or "Amount Spent", value=amount[:1024], inline=False)
+    embed.add_field(name=config.get("amount_label") or "Amount Spent",
+                    value=storage.format_amount(value, symbol), inline=False)
     embed.add_field(name=config.get("item_label") or "Items Purchased", value=item[:1024], inline=False)
+    if config.get("show_total", True):
+        embed.add_field(
+            name=config.get("total_label") or "Total Spent With Us",
+            value=f"{storage.format_amount(total, symbol)} across {purchases} purchase{'s' if purchases != 1 else ''}",
+            inline=False,
+        )
     embed.add_field(name=config.get("note_label") or "Note",
                     value=config.get("note_text") or "Thanks for shopping with us!", inline=False)
     apply_footer(embed, config.get("footer"))
     if config.get("image_url"):
         embed.set_image(url=config["image_url"])
 
-    results = []
+    results = [f"🧾 Recorded {storage.format_amount(value, symbol)}. "
+               f"{customer.display_name} has spent {storage.format_amount(total, symbol)} in total"]
     try:
         await customer.send(embed=embed, silent=True)
         results.append(f"✅ Receipt sent to {customer.mention}")

@@ -33,14 +33,29 @@ To change a panel that's already posted, run `/ticketpanel` again.
 
 Folder and file names must be lowercase letters, numbers, `-` or `_`.
 
+### Panel settings worth knowing
+
+| Setting | What it does |
+| --- | --- |
+| `link_label`, `link_url` | The link button under the panel. Set `link_url` to `""` to hide it |
+| `ping_roles` | Role IDs pinged when a ticket opens, e.g. `[123456789012345678]`. To ping a role that isn't set as mentionable, the bot needs the "Mention @everyone, @here and All Roles" permission |
+| `allowed_roles` | Role IDs that can see and manage this panel's tickets |
+| `use_form`, `form_fields` | Up to 5 questions the customer answers before the ticket opens |
+
+### Receipts and spending totals
+
+`/receipt` records each purchase in `data/purchases.json` and shows the customer's running total on the receipt.
+That file is created automatically, is git-ignored (it's customer data), and should be backed up with the bot.
+Turn the total off with `"show_total": false` in `receipt_config.json`, or change `currency_symbol` and `total_label`.
+
 ## Commands
 
 | Command | Who | What |
 | --- | --- | --- |
 | `/ticketpanel <panel>` | Admins | Post a ticket panel in the current channel |
-| `/closeticket` | Ticket owner or staff | Send the transcript to the owner and the log channel, then delete the ticket |
+| `/closeticket` (or the Close Ticket button) | Ticket owner or staff | Show each step in the ticket while it sends the transcript to the owner and the log channel, then delete the ticket |
 | `/add <user>`, `/remove <user>` | Staff, in a ticket | Give or take away access to the ticket |
-| `/receipt <customer> <amount> <item>` | Staff | DM a receipt and post a vouch button |
+| `/receipt <customer> <amount> <item>` | Staff | DM a receipt with the customer's total spent, and post a vouch button |
 
 Staff means server admins, anyone with a role listed in `STAFF_ROLE_IDS` or `STAFF_ROLE_NAMES`,
 and, inside a ticket, anyone with one of that panel's `allowed_roles`.

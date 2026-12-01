@@ -59,7 +59,9 @@ def test_transcript_includes_attachments_and_embeds():
                     yield m
             return gen()
 
-    text = asyncio.run(bot.build_transcript(Channel())).decode()
+    data, count = asyncio.run(bot.build_transcript(Channel()))
+    text = data.decode()
+    assert count == 4
     assert "4 messages" in text
     assert "hello" in text and "[Embed] Welcome | Hi | Email: a@b.c" in text
     assert "[Attachment] pic.png https://cdn/pic.png" in text and "[No content]" in text
@@ -89,3 +91,73 @@ def test_is_staff_rules(monkeypatch):
     assert bot.is_staff(FakeMember([role(77, "y")]), {"allowed_roles": ["77"]})
     assert not bot.is_staff(FakeMember([role(1, "Member")]))
     assert not bot.is_staff(SimpleNamespace())  # a non-member (DM user)
+
+
+def test_panel_link_button():
+    assert bot.panel_link({}) == ("Instant Delivery", "https://geniuscorp.shop")
+    assert bot.panel_link({"link_label": "Shop", "link_url": "https://example.com"}) == ("Shop", "https://example.com")
+    assert bot.panel_link({"link_url": ""}) is None
+    assert bot.panel_link({"link_url": "javascript:alert(1)"}) is None
+    view = bot.panel_view("main", {"link_url": ""})
+    assert len(view.children) == 1  # just the Open Ticket button
+    view = bot.panel_view("main", {"link_label": "Store", "link_url": "https://example.com"})
+    assert view.children[1].url == "https://example.com" and view.children[1].label == "Store"
+
+
+def test_every_shipped_panel_builds_a_valid_view(data_dir):
+    for panel in bot.storage.list_panels():
+        view = bot.panel_view(panel, bot.storage.load_panel(panel))
+        assert view.children
+
+
+def test_close_ticket_runs_every_step(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    owner_id = 123456789012345678
+    channel = MagicMock(spec=bot.discord.TextChannel)
+    channel.id, channel.name = 42, "ticket-someone"
+    channel.topic = bot.ticket_topic(owner_id, "main")
+    channel.delete = AsyncMock()
+
+    async def fake_transcript(ch):
+        return b"hello", 3
+    monkeypatch.setattr(bot, "build_transcript", fake_transcript)
+    monkeypatch.setattr(bot.asyncio, "sleep", AsyncMock())
+
+    owner = MagicMock()
+    owner.send = AsyncMock()
+    log_channel = MagicMock()
+    log_channel.send = AsyncMock()
+    monkeypatch.setattr(bot, "get_text_channel", AsyncMock(return_value=log_channel))
+
+    interaction = MagicMock()
+    interaction.channel = channel
+    interaction.user.id = owner_id  # the owner closes their own ticket
+    interaction.guild.get_member.return_value = owner
+    interaction.response.send_message = AsyncMock()
+    interaction.edit_original_response = AsyncMock()
+
+    asyncio.run(bot.close_ticket(interaction))
+
+    owner.send.assert_awaited_once()
+    log_channel.send.assert_awaited_once()
+    channel.delete.assert_awaited_once()
+    final = interaction.edit_original_response.await_args_list[-1].kwargs["embed"].description
+    assert "Transcript saved (3 messages)" in final
+    assert "sent to the ticket owner" in final and "posted to the log channel" in final
+    assert 42 not in bot.bot.closing
+
+
+def test_close_refused_outside_ticket():
+    from unittest.mock import AsyncMock, MagicMock
+
+    channel = MagicMock(spec=bot.discord.TextChannel)
+    channel.topic, channel.name = "General chat", "general"
+    channel.delete = AsyncMock()
+    interaction = MagicMock()
+    interaction.channel = channel
+    interaction.response.is_done.return_value = False
+    interaction.response.send_message = AsyncMock()
+    asyncio.run(bot.close_ticket(interaction))
+    channel.delete.assert_not_awaited()
+    assert "only works inside a ticket" in interaction.response.send_message.await_args.args[0]

@@ -129,3 +129,53 @@ def form_fields(panel_config):
     if fields is None:
         fields = panel_config.get("form_options")
     return [f for f in (fields or []) if isinstance(f, dict) and f.get("label")]
+
+
+# ---------------------------------------------------------------------------
+# Purchase history (for receipt totals)
+# ---------------------------------------------------------------------------
+
+DATA_DIR = os.path.join(BASE_DIR, "data")
+PURCHASES_FILE = "purchases.json"
+
+
+def parse_amount(text):
+    """'$1,250.50' -> 1250.5. Returns None if it isn't a positive amount."""
+    if isinstance(text, (int, float)) and not isinstance(text, bool):
+        value = float(text)
+    else:
+        cleaned = re.sub(r"[^\d.\-]", "", str(text or ""))
+        if not re.fullmatch(r"-?\d+(\.\d+)?|-?\.\d+", cleaned):
+            return None
+        value = float(cleaned)
+    return round(value, 2) if value > 0 else None
+
+
+def format_amount(value, symbol="$"):
+    return f"{symbol}{value:,.2f}"
+
+
+def _purchases_path():
+    return os.path.join(DATA_DIR, PURCHASES_FILE)
+
+
+def load_purchases():
+    path = _purchases_path()
+    if not os.path.exists(path):
+        return {}
+    return load_json(path)
+
+
+def record_purchase(user_id, amount, item, staff_id, when):
+    """Add a purchase and return (total spent, number of purchases) for that customer."""
+    data = load_purchases()
+    history = data.setdefault(str(user_id), [])
+    history.append({"amount": amount, "item": item, "by": str(staff_id), "date": when})
+    save_json(_purchases_path(), data)
+    return customer_totals(user_id, data)
+
+
+def customer_totals(user_id, data=None):
+    data = load_purchases() if data is None else data
+    history = data.get(str(user_id), [])
+    return round(sum(float(p.get("amount", 0)) for p in history), 2), len(history)

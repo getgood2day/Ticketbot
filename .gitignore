@@ -9,5 +9,8 @@ __pycache__/
 venv/
 .pytest_cache/
 
+# Purchase history (customer data, stays on the machine running the bot)
+data/
+
 # Temp files from atomic config writes
 .tmp-*.json

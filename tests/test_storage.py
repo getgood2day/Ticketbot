@@ -55,3 +55,21 @@ def test_form_fields_accepts_old_key():
     assert storage.form_fields({"form_options": [{"label": "A"}, {"label": ""}]}) == [{"label": "A"}]
     assert storage.form_fields({"form_fields": [{"label": "B"}], "form_options": [{"label": "A"}]}) == [{"label": "B"}]
     assert storage.form_fields({}) == []
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("25", 25.0), ("$25.50", 25.5), ("1,250", 1250.0), ("€ 9.99", 9.99), (12, 12.0),
+    ("0", None), ("-5", None), ("abc", None), ("", None), ("1.2.3", None), (True, None),
+])
+def test_parse_amount(text, expected):
+    assert storage.parse_amount(text) == expected
+
+
+def test_purchase_totals_accumulate(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DATA_DIR", str(tmp_path / "data"))
+    assert storage.customer_totals(1) == (0, 0)
+    assert storage.record_purchase(1, 25.5, "Item A", 99, "2026-12-01T00:00:00") == (25.5, 1)
+    assert storage.record_purchase(1, 10, "Item B", 99, "2026-12-02T00:00:00") == (35.5, 2)
+    assert storage.record_purchase(2, 5, "Item C", 99, "2026-12-02T00:00:00") == (5, 1)
+    assert storage.customer_totals(1) == (35.5, 2)
+    assert storage.format_amount(1234.5) == "$1,234.50"

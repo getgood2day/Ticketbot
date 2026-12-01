@@ -52,5 +52,8 @@
             "required": true,
             "long": true
         }
-    ]
+    ],
+    "link_label": "Instant Delivery",
+    "link_url": "https://geniuscorp.shop",
+    "ping_roles": []
 }

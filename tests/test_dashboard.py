@@ -181,3 +181,16 @@ def test_app_refuses_default_password(monkeypatch):
     monkeypatch.setattr(dashboard.settings, "DASHBOARD_PASSWORD", "yourpassword")
     with pytest.raises(SystemExit):
         dashboard.main()
+
+
+def test_link_and_ping_settings_validated(client):
+    form = browser_form(client, "/edit/tickets/main")
+    assert form["link_url"] == "https://geniuscorp.shop" and form["ping_roles"] == "[]"
+    bad = dict(form, link_url="geniuscorp.shop")
+    assert client.post("/edit/tickets/main", data=bad, headers=AUTH).status_code == 400
+    bad = dict(form, ping_roles='["abc"]')
+    assert client.post("/edit/tickets/main", data=bad, headers=AUTH).status_code == 400
+    good = dict(form, link_url="", ping_roles="[123456789012345678]", link_label="Shop")
+    assert client.post("/edit/tickets/main", data=good, headers=AUTH).status_code == 302
+    cfg = storage.load_panel("main")
+    assert cfg["link_url"] == "" and cfg["ping_roles"] == [123456789012345678]

@@ -108,6 +108,13 @@ def validate(data):
         if key.rsplit(".", 1)[-1] == "color" or key.endswith("_color"):
             if value not in (None, "") and not storage.is_valid_color(value):
                 errors.append(f"{key}: '{value}' is not a valid color. Use a hex code like #42f7f7")
+    link_url = data.get("link_url")
+    if isinstance(link_url, str) and link_url.strip() and not link_url.strip().lower().startswith(("https://", "http://")):
+        errors.append("link_url must start with https:// (or leave it empty to hide the link button)")
+    ping_roles = data.get("ping_roles")
+    if ping_roles is not None and (not isinstance(ping_roles, list)
+                                   or not all(str(r).strip().isdigit() for r in ping_roles)):
+        errors.append("ping_roles must be a list of role IDs, for example [123456789012345678]")
     for i, opt in enumerate(data.get("dropdown_options") or []):
         if not opt.get("title") or not opt.get("panel"):
             errors.append(f"Dropdown option {i + 1} needs a title and a panel")
