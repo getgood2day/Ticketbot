@@ -1,0 +1,16 @@
+# Secrets
+.env
+config.py
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Purchase history (customer data, stays on the machine running the bot)
+data/
+
+# Temp files from atomic config writes
+.tmp-*.json

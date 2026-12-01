@@ -1,0 +1,59 @@
+{
+    "dropdown_options": [
+        {
+            "title": "Billing Support",
+            "description": "Questions about charges, refunds, or invoices.",
+            "panel": "billing"
+        },
+        {
+            "title": "Technical Help",
+            "description": "Issues with the product or service.",
+            "panel": "technical"
+        },
+        {
+            "title": "General Inquiry",
+            "description": "Anything else you want to ask.",
+            "panel": "general"
+        }
+    ],
+    "embed_title": "Need Help?",
+    "embed_description": "Select a support topic below to open a ticket.zzzz",
+    "embed_color": "#42f7f7",
+    "footer_image": "https://your-image-link.com/footer.png",
+    "use_dropdown": true,
+    "ticket_prefix": "ticket",
+    "category_id": 123456789012345678,
+    "allowed_roles": [
+        123456789012345678
+    ],
+    "permissions": {
+        "view_channel": true,
+        "send_messages": true,
+        "read_message_history": true,
+        "attach_files": true
+    },
+    "use_form": true,
+    "welcome_embed": {
+        "title": "Welcome to Support!",
+        "description": "Thank you for opening a ticket. A team member will assist you shortly.",
+        "color": "#42f7f7",
+        "footer_image": "https://your-image-link.com/welcome-banner.png"
+    },
+    "form_fields": [
+        {
+            "label": "asdf",
+            "placeholder": "asfda",
+            "required": true,
+            "long": true
+        },
+        {
+            "label": "asfsdf",
+            "placeholder": "afsfs",
+            "required": true,
+            "long": true
+        }
+    ],
+    "link_label": "Instant Delivery",
+    "link_url": "https://geniuscorp.shop",
+    "ping_roles": []
+}

@@ -1,0 +1,245 @@
+{% extends "base.html" %}
+{% block title %}Edit {{ file_label }}{% endblock %}
+{% block head %}
+<style>
+    label { display: block; margin: 12px 0 4px; font-weight: bold; }
+    input, textarea, select { width: 100%; padding: 10px; font-size: 16px; box-sizing: border-box; }
+    textarea { min-height: 80px; }
+    .box { border: 1px solid #ccc; padding: 12px; margin-bottom: 15px; background-color: #f9f9f9; }
+    .section-title { margin-top: 40px; padding-top: 10px; border-top: 2px solid #ddd; font-size: 18px; font-weight: bold; }
+    .remove-btn { background-color: #f44336; color: white; margin-top: 10px; border: none; padding: 8px 12px; cursor: pointer; }
+    .add-btn { margin-top: 10px; padding: 8px 12px; background-color: #4CAF50; color: white; border: none; cursor: pointer; }
+    .actions { margin-top: 30px; display: flex; gap: 10px; }
+    .actions button { padding: 10px 20px; font-size: 16px; cursor: pointer; }
+    #preview { display: none; margin-top: 24px; background: #313338; color: #dbdee1; padding: 16px; border-radius: 8px; }
+    #preview .embed { border-left: 4px solid #42f7f7; background: #2b2d31; padding: 12px 16px; border-radius: 4px; }
+    #preview .embed h3 { margin: 0 0 8px; color: #fff; }
+    #preview .embed p { white-space: pre-wrap; margin: 0; }
+    #preview img { max-width: 100%; margin-top: 10px; border-radius: 4px; }
+</style>
+{% endblock %}
+{% block content %}
+<h2>Editing: {{ file_label }}</h2>
+
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+
+{% if parsed or raw %}
+<form method="POST" id="config-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+    {% for key, value in parsed.items() %}
+    {% if key not in ['dropdown_options', 'use_dropdown', 'form_options', 'use_form', 'form_fields'] %}
+        <label for="f-{{ loop.index }}">{{ key.replace('.', ' ➔ ') }}</label>
+        {% if value is sameas true or value is sameas false %}
+            <select id="f-{{ loop.index }}" name="{{ key }}">
+                <option value="true" {% if value %}selected{% endif %}>true</option>
+                <option value="false" {% if not value %}selected{% endif %}>false</option>
+            </select>
+        {% elif value is string and ('description' in key or 'note' in key) %}
+            <textarea id="f-{{ loop.index }}" name="{{ key }}">{{ value }}</textarea>
+        {% elif 'color' in key %}
+            <input id="f-{{ loop.index }}" type="text" name="{{ key }}" value="{{ value|field_value }}" placeholder="#42f7f7">
+        {% elif value is string and ('url' in key or 'image' in key) %}
+            <input id="f-{{ loop.index }}" type="url" name="{{ key }}" value="{{ value }}" placeholder="https://...">
+        {% else %}
+            <input id="f-{{ loop.index }}" type="text" name="{{ key }}" value="{{ value|field_value }}">
+        {% endif %}
+    {% endif %}
+    {% endfor %}
+
+    {% if is_ticket_file %}
+        {% set dropdowns = raw.dropdown_options or [] %}
+        {% set form_list = raw.form_fields if raw.form_fields is defined else (raw.form_options or []) %}
+
+        <div class="section-title">Dropdown Options</div>
+        <p class="muted">When on, the panel shows a dropdown instead of an "Open Ticket" button. Each option's panel is the folder whose settings that ticket uses (max 25 options).</p>
+        <label for="use_dropdown_select">Use Dropdown</label>
+        <select name="use_dropdown" id="use_dropdown_select">
+            <option value="true" {% if raw.use_dropdown %}selected{% endif %}>true</option>
+            <option value="false" {% if not raw.use_dropdown %}selected{% endif %}>false</option>
+        </select>
+
+        <div id="dropdown-options-section">
+            <div id="dropdown-options">
+                {% for opt in dropdowns %}
+                <div class="box dropdown-box">
+                    <label>Title</label>
+                    <input type="text" data-field="dropdown_title" value="{{ opt.title }}" maxlength="100">
+                    <label>Description</label>
+                    <input type="text" data-field="dropdown_description" value="{{ opt.description }}" maxlength="100">
+                    <label>Panel</label>
+                    <input type="text" data-field="dropdown_panel" value="{{ opt.panel }}" list="panel-names">
+                    <button type="button" class="remove-btn" onclick="removeBox(this)">🗑 Remove</button>
+                </div>
+                {% endfor %}
+            </div>
+            <input type="hidden" name="dropdown_count" id="dropdown_count" value="{{ dropdowns|length }}">
+            <button type="button" class="add-btn" onclick="addBox('dropdown')">➕ Add Dropdown Option</button>
+        </div>
+
+        <div class="section-title">Form</div>
+        <p class="muted">When on, customers answer these questions before their ticket opens (max 5, labels up to 45 characters).</p>
+        <label for="use_form_select">Use Form</label>
+        <select name="use_form" id="use_form_select">
+            <option value="true" {% if raw.use_form %}selected{% endif %}>true</option>
+            <option value="false" {% if not raw.use_form %}selected{% endif %}>false</option>
+        </select>
+
+        <div id="form-options-section">
+            <div id="form-options">
+                {% for field in form_list %}
+                <div class="box form-box">
+                    <label>Label</label>
+                    <input type="text" data-field="form_label" value="{{ field.label }}" maxlength="45">
+                    <label>Placeholder</label>
+                    <input type="text" data-field="form_placeholder" value="{{ field.placeholder }}" maxlength="100">
+                    <label>Required</label>
+                    <select data-field="form_required">
+                        <option value="true" {% if field.required %}selected{% endif %}>true</option>
+                        <option value="false" {% if not field.required %}selected{% endif %}>false</option>
+                    </select>
+                    <label>Long answer</label>
+                    <select data-field="form_long">
+                        <option value="true" {% if field.long %}selected{% endif %}>true</option>
+                        <option value="false" {% if not field.long %}selected{% endif %}>false</option>
+                    </select>
+                    <button type="button" class="remove-btn" onclick="removeBox(this)">🗑 Remove</button>
+                </div>
+                {% endfor %}
+            </div>
+            <input type="hidden" name="form_count" id="form_count" value="{{ form_list|length }}">
+            <button type="button" class="add-btn" onclick="addBox('form')">➕ Add Form Field</button>
+        </div>
+
+        <datalist id="panel-names">
+            {% for p in panels %}<option value="{{ p }}">{% endfor %}
+        </datalist>
+
+        <template id="dropdown-template">
+            <div class="box dropdown-box">
+                <label>Title</label>
+                <input type="text" data-field="dropdown_title" maxlength="100">
+                <label>Description</label>
+                <input type="text" data-field="dropdown_description" maxlength="100">
+                <label>Panel</label>
+                <input type="text" data-field="dropdown_panel" list="panel-names">
+                <button type="button" class="remove-btn" onclick="removeBox(this)">🗑 Remove</button>
+            </div>
+        </template>
+        <template id="form-template">
+            <div class="box form-box">
+                <label>Label</label>
+                <input type="text" data-field="form_label" maxlength="45">
+                <label>Placeholder</label>
+                <input type="text" data-field="form_placeholder" maxlength="100">
+                <label>Required</label>
+                <select data-field="form_required"><option value="true" selected>true</option><option value="false">false</option></select>
+                <label>Long answer</label>
+                <select data-field="form_long"><option value="true">true</option><option value="false" selected>false</option></select>
+                <button type="button" class="remove-btn" onclick="removeBox(this)">🗑 Remove</button>
+            </div>
+        </template>
+    {% endif %}
+
+    <div class="actions">
+        <button type="submit">💾 Save</button>
+        <button type="button" onclick="togglePreview()">📦 Preview Embed</button>
+    </div>
+</form>
+
+<div id="preview">
+    <div class="embed" id="preview-embed">
+        <h3 id="preview-title"></h3>
+        <p id="preview-desc"></p>
+        <img id="preview-img" alt="" hidden>
+    </div>
+</div>
+{% endif %}
+
+<script>
+const LIMITS = { dropdown: 25, form: 5 };
+
+function addBox(kind) {
+    const container = document.getElementById(kind === 'dropdown' ? 'dropdown-options' : 'form-options');
+    if (container.children.length >= LIMITS[kind]) {
+        alert('Discord allows at most ' + LIMITS[kind] + (kind === 'dropdown' ? ' dropdown options.' : ' form fields.'));
+        return;
+    }
+    const tpl = document.getElementById(kind + '-template');
+    container.appendChild(tpl.content.cloneNode(true));
+}
+
+function removeBox(button) {
+    button.closest('.box').remove();
+}
+
+// Give every dropdown/form box sequential field names right before submitting,
+// so removing a box in the middle never leaves gaps or stale values.
+function renumber(containerId, countId) {
+    const container = document.getElementById(containerId);
+    if (!container) return;
+    const boxes = container.querySelectorAll('.box');
+    boxes.forEach((box, i) => {
+        box.querySelectorAll('[data-field]').forEach(el => { el.name = el.dataset.field + '_' + i; });
+    });
+    document.getElementById(countId).value = boxes.length;
+}
+
+function toggleSection(selectId, sectionId) {
+    const s = document.getElementById(selectId);
+    const sec = document.getElementById(sectionId);
+    if (!s || !sec) return;
+    sec.style.display = (s.value === 'true') ? 'block' : 'none';
+}
+
+function field(name) {
+    return document.querySelector('[name="' + name + '"]');
+}
+
+function firstValue(names) {
+    for (const n of names) {
+        const el = field(n);
+        if (el && el.value) return el.value;
+    }
+    return '';
+}
+
+function updatePreview() {
+    const title = firstValue(['embed_title', 'welcome_embed.title', 'title']);
+    const desc = firstValue(['embed_description', 'welcome_embed.description', 'description', 'note_text']);
+    const color = firstValue(['embed_color', 'welcome_embed.color', 'color']);
+    const image = firstValue(['footer_image', 'welcome_embed.footer_image', 'image_url']);
+    document.getElementById('preview-title').textContent = title;
+    document.getElementById('preview-desc').textContent = desc;
+    document.getElementById('preview-embed').style.borderLeftColor = /^#?[0-9a-fA-F]{6}$/.test(color)
+        ? (color.startsWith('#') ? color : '#' + color) : '#42f7f7';
+    const img = document.getElementById('preview-img');
+    if (image) { img.src = image; img.hidden = false; } else { img.hidden = true; }
+}
+
+function togglePreview() {
+    const p = document.getElementById('preview');
+    const show = p.style.display !== 'block';
+    p.style.display = show ? 'block' : 'none';
+    if (show) updatePreview();
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    const form = document.getElementById('config-form');
+    if (!form) return;
+    form.addEventListener('submit', () => {
+        renumber('dropdown-options', 'dropdown_count');
+        renumber('form-options', 'form_count');
+    });
+    form.addEventListener('input', () => {
+        if (document.getElementById('preview').style.display === 'block') updatePreview();
+    });
+    const pairs = [['use_dropdown_select', 'dropdown-options-section'], ['use_form_select', 'form-options-section']];
+    pairs.forEach(([sel, sec]) => {
+        const el = document.getElementById(sel);
+        if (el) el.addEventListener('change', () => toggleSection(sel, sec));
+        toggleSection(sel, sec);
+    });
+});
+</script>
+{% endblock %}
