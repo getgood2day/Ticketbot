@@ -1,0 +1,10 @@
+Changes:
+1. /add to add users to the ticket
+2. finish /close commands 
+--- Sends transcript to the customer 
+--- Sends transcript to transcript channel
+--- Prints what its doing every step
+--- Closes the ticket channel
+3. Receipt will show how much the customer has spent with you
+4. Add the link option to the panel configs so the customer can easily put a different link in each panel
+5. Make it have an option in the panel configs to ping a certain role when ticket is opened
