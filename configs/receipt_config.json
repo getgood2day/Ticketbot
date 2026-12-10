@@ -1,0 +1,17 @@
+{
+    "title": "🧾 GeniusCorp Receipt",
+    "color": "#42f7f7",
+    "customer_label": "Customer",
+    "amount_label": "Total Paid",
+    "item_label": "Items Purchased",
+    "note_label": "Message",
+    "note_text": "Thank you for choosing GeniusCorp!",
+    "footer": {
+        "text": "Issued by GeniusCorp",
+        "icon_url": "https://i.ibb.co/PGpCK36X/PROFILE-BANNER.gif"
+    },
+    "image_url": "https://i.ibb.co/PGpCK36X/PROFILE-BANNER.gif",
+    "currency_symbol": "$",
+    "show_total": true,
+    "total_label": "Total Spent With Us"
+}

@@ -1,0 +1,37 @@
+{
+    "use_dropdown": false,
+    "use_form": false,
+    "dropdown_options": [],
+    "embed_title": "Need Help?",
+    "embed_description": "Select a support topic below to open a ticket.",
+    "embed_color": "#42f7f7",
+    "footer_image": "https://your-image-link.com/footer.png",
+    "ticket_prefix": "ticket",
+    "category_id": 123456789012345678,
+    "allowed_roles": [
+        123456789012345678
+    ],
+    "permissions": {
+        "view_channel": true,
+        "send_messages": true,
+        "read_message_history": true,
+        "attach_files": true
+    },
+    "welcome_embed": {
+        "title": "Welcome to Support!",
+        "description": "Thank you for opening a ticket. A team member will assist you shortly.",
+        "color": "#42f7f7",
+        "footer_image": "https://your-image-link.com/welcome-banner.png"
+    },
+    "form_fields": [
+        {
+            "label": "dgs",
+            "placeholder": "sgdgs",
+            "required": true,
+            "long": true
+        }
+    ],
+    "link_label": "Instant Delivery",
+    "link_url": "https://geniuscorp.shop",
+    "ping_roles": []
+}

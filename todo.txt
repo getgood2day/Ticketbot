@@ -1,0 +1,10 @@
+Done:
+1. /add to add users to the ticket (also /remove)
+2. /close commands
+--- Sends transcript to the customer
+--- Sends transcript to transcript channel
+--- Shows what it's doing every step in the ticket
+--- Closes the ticket channel
+3. Receipt shows how much the customer has spent with you (data/purchases.json)
+4. link_label / link_url in each panel config for its own link button
+5. ping_roles in each panel config to ping roles when a ticket opens
